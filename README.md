@@ -74,6 +74,57 @@ For a hassle-free online experience, you can also use the hosted version at http
 
 Please follow instructions on https://guides.go-cart.io/#/tutorials/online, but access your locally-running instance at [http://localhost:5001](http://localhost:5001) instead of https://go-cart.io.
 
+## Development Setup
+
+Use a separate checkout for development. Both Compose files use `./data`, so switching between them in the same directory can reuse an incompatible PostgreSQL database.
+
+For the **VS Code Dev Container** workflow, see the [Developer Guide](https://guides.go-cart.io/#/developers/cartogram-web). VS Code forwards port 5173 for Vite.
+
+### CLI Setup (without VS Code)
+
+Start Docker Desktop or Colima with Docker Compose installed. Install [Node.js](https://nodejs.org/) and npm on your Mac or Linux machine. Run the following commands from the root of your development checkout of `cartogram-docker`.
+
+1. Clone the web application and build the frontend manifest that Flask reads at startup. Skip the clone if you already have `cartogram-web` here.
+
+   ```sh
+   git clone https://github.com/go-cart-io/cartogram-web.git
+   npm --prefix cartogram-web/frontend ci
+   npm --prefix cartogram-web/frontend run build-only
+   ```
+
+2. Create the development configuration. If you already have a `.env` file, skip this command and set `COMPOSE_FILE=docker-compose-dev.yml` in that file to preserve your other settings.
+
+   ```sh
+   sed 's/^COMPOSE_FILE=docker-compose\.yml$/COMPOSE_FILE=docker-compose-dev.yml/' .env.dist > .env
+   ```
+
+3. Build and start the services with a local development tag. The source directory mounted at `/root` hides the generator bundled in the image, so download it into the mounted checkout on first use.
+
+   ```sh
+   export TAG=:dev
+   docker compose up -d --build
+   docker compose exec webdev bash /root/tools/pull-executable.sh
+   ```
+
+4. Start Flask in the container and Vite on the host. Compose maps Flask to port 5005 and leaves port 5173 free for Vite.
+
+   ```sh
+   docker compose exec -d webdev flask run --host=0.0.0.0 --port=5000 --debug
+   npm --prefix cartogram-web/frontend run dev -- --host 127.0.0.1 --strictPort
+   ```
+
+5. Open [http://127.0.0.1:5005](http://127.0.0.1:5005). Keep Vite running while you edit the application.
+
+### Stopping
+
+Press Ctrl+C to stop Vite, then stop the development services in the same terminal.
+
+```sh
+docker compose -f docker-compose-dev.yml down
+```
+
+If you started Colima just for this project, you can now run `colima stop`.
+
 ## Server-related Actions
 
 This repository is intended for local Docker deployments.
