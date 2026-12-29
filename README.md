@@ -76,13 +76,24 @@ Please follow instructions on https://guides.go-cart.io/#/tutorials/online, but 
 
 ## Development Setup
 
-Use a separate checkout for development. Both Compose files use `./data`, so switching between them in the same directory can reuse an incompatible PostgreSQL database.
+Use a separate directory **with a different name** for development. Each checkout stores maps and PostgreSQL files under `./data`. [Compose uses the directory name](https://docs.docker.com/compose/how-tos/project-name/) to identify the project by default. Two folders called `cartogram-docker`, even under different parents, can cause Compose to replace the other project's Redis and PostgreSQL containers.
+
+For a new development checkout, run these commands alongside the regular checkout.
+
+```sh
+git clone https://github.com/go-cart-io/cartogram-docker.git cartogram-docker-dev
+cd cartogram-docker-dev
+```
+
+If you already have a separate checkout with the same folder name, you can set `COMPOSE_PROJECT_NAME=cartogram-docker-dev` in its development `.env` instead. Check which project owns your containers before changing names. If you have PostgreSQL 12 data, [read the upgrade instructions](#troubleshooting-upgrading-database-from-v12-to-v18-previous-repo-versions) before updating the checkout or changing the project name.
 
 For the **VS Code Dev Container** workflow, see the [Developer Guide](https://guides.go-cart.io/#/developers/cartogram-web). VS Code forwards port 5173 for Vite.
 
 ### CLI Setup (without VS Code)
 
-Start Docker Desktop or Colima with Docker Compose installed. Install [Node.js](https://nodejs.org/) and npm on your Mac or Linux machine. Run the following commands from the root of your development checkout of `cartogram-docker`.
+Start Docker Desktop or Colima with Docker Compose installed. Use [Node.js 24](https://nodejs.org/) with npm on the host. The current frontend dependencies require at least 20.19 on Node 20 or 22.12 on Node 22.
+
+Run the commands below from the development checkout. Use fresh terminals without exported `TAG`, `COMPOSE_FILE` or `COMPOSE_PROJECT_NAME` values. [Shell variables override `.env`](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/). If you exported `TAG` during the regular setup, run `unset TAG` first.
 
 1. Clone the web application and build the frontend manifest that Flask reads at startup. Skip the clone if you already have `cartogram-web` here.
 
@@ -92,35 +103,40 @@ Start Docker Desktop or Colima with Docker Compose installed. Install [Node.js](
    npm --prefix cartogram-web/frontend run build-only
    ```
 
-2. Create the development configuration. If you already have a `.env` file, skip this command and set `COMPOSE_FILE=docker-compose-dev.yml` in that file to preserve your other settings.
+2. For a new checkout, create the development configuration. If `.env` already exists, skip both commands and edit the file to set `COMPOSE_FILE=docker-compose-dev.yml` and `TAG=:dev`. This keeps the development image tag across terminal sessions.
 
    ```sh
    sed 's/^COMPOSE_FILE=docker-compose\.yml$/COMPOSE_FILE=docker-compose-dev.yml/' .env.dist > .env
+   printf '\nTAG=:dev\n' >> .env
    ```
 
-3. Build and start the services with a local development tag. The source directory mounted at `/root` hides the generator bundled in the image, so download it into the mounted checkout on first use.
+3. Check that `docker compose config --images` lists `gocartio/cartogram-web:dev`. Build and start the services. The source directory mounted at `/root` hides the generator bundled in the image, so download it into the mounted checkout on first use.
 
    ```sh
-   export TAG=:dev
    docker compose up -d --build
    docker compose exec webdev bash /root/tools/pull-executable.sh
    ```
 
-4. Start Flask in the container and Vite on the host. Compose maps Flask to port 5005 and leaves port 5173 free for Vite.
+4. Start Flask in the foreground so you can see startup errors and tracebacks. Keep this terminal open. Only use this debug setup on a trusted network. The development file publishes Flask, Redis and PostgreSQL on the host.
 
    ```sh
-   docker compose exec -d webdev flask run --host=0.0.0.0 --port=5000 --debug
+   docker compose exec webdev flask run --host=0.0.0.0 --port=5000 --debug
+   ```
+
+5. In a second terminal, change to the same development checkout and start Vite on the host.
+
+   ```sh
    npm --prefix cartogram-web/frontend run dev -- --host 127.0.0.1 --strictPort
    ```
 
-5. Open [http://127.0.0.1:5005](http://127.0.0.1:5005). Keep Vite running while you edit the application.
+6. Open [http://127.0.0.1:5005](http://127.0.0.1:5005). Keep both processes running while you edit the application.
 
 ### Stopping
 
-Press Ctrl+C to stop Vite, then stop the development services in the same terminal.
+Press Ctrl+C in each terminal to stop Flask and Vite. From the development checkout, stop the services.
 
 ```sh
-docker compose -f docker-compose-dev.yml down
+docker compose down
 ```
 
 If you started Colima just for this project, you can now run `colima stop`.
@@ -155,60 +171,50 @@ Development of this software has been supported by the Ministry of Education, Si
 
 ## Troubleshooting: Upgrading Database from v12 to v18 (Previous Repo Versions)
 
-If you are updating from an older version of this repository that used PostgreSQL `12-alpine` to the latest version (`18-alpine`), a direct container restart will fail because PostgreSQL 18 cannot read v12 data files and requires a new volume path structure.
+These steps upgrade the standard local `cartogram` database, owned by the `cartogram` user. PostgreSQL 18 needs a [different mount point](https://github.com/docker-library/docs/blob/master/postgres/README.md#pgdata) and cannot open a PostgreSQL 12 data directory directly.
 
-Follow these steps to safely back up your data, update your environment, and restore your database:
+Use the original checkout, Compose project name and credentials throughout. Run the commands one at a time and **stop on any error**. The archive below contains only the application database. If you have additional databases, roles or tablespaces, plan a [full cluster backup](https://www.postgresql.org/docs/current/app-pg-dumpall.html) first.
 
-1. **Create a Full Database Backup:** Do this while your old v12 container is still running.
-   Export all databases, roles, and schemas from your running version 12 container to your host machine:
+1. Run `docker compose ps -a` and identify the original PostgreSQL 12 container. If it is stopped, use `docker compose start postgres` to restart that existing container. Before proceeding, verify that the mount below points to this checkout's `data/postgres` and that the server reports 12.x.
 
-```bash
-docker exec -t cartogram-docker-postgres-1 pg_dumpall -c -U cartogram > postgres12_backup.sql
-```
+   ```sh
+   docker inspect --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' "$(docker compose ps -q postgres)"
+   docker compose exec -T postgres psql -U cartogram -d cartogram -Atc 'SHOW server_version'
+   ```
 
-2. **Shut Down the Stack:** Stops all running services.
-   Bring down the containers so you can safely reset the local data directory:
+2. Stop writes with `docker compose stop web` for the regular stack or `docker compose stop webdev` for development. Note the map count and export the database to a new, private directory.
 
-```bash
-docker compose down
-```
+   ```sh
+   docker compose exec -T postgres psql -U cartogram -d cartogram -c 'SELECT count(*) FROM cartogram_entry;'
+   mkdir -m 700 ./data/upgrade-v12
+   docker compose exec -T postgres pg_dump -U cartogram -Fc cartogram > ./data/upgrade-v12/cartogram.dump
+   docker compose exec -T postgres pg_restore --list < ./data/upgrade-v12/cartogram.dump
+   ```
 
-3. **Reset the Local Data Directory:** Postgres 18 requires the volume mounted at /var/lib/postgresql.
-   Move your old incompatible v12 data folder out of the way and create a clean directory for version 18:
+   Check for a `TABLE DATA` entry for `cartogram_entry` in the archive listing. Keep a separate private copy of the dump and the corresponding `./data/userdata` files before continuing. The map files live outside PostgreSQL.
 
-```bash
-mv ./data/postgres ./data/postgres_old
-mkdir -p ./data/postgres
-```
+3. Stop the old stack and update the checkout. Check that the selected Compose file now uses `postgres:18-alpine` and mounts `./data/postgres` at `/var/lib/postgresql`. If it still uses version 12, stop here and leave the original directory in place.
 
-4. **Start the Upgraded Stack:** Docker Compose will spin up postgres:18-alpine with the new volume path.
-   Pull the latest code changes (ensuring your `docker-compose.yml` points to `/var/lib/postgresql`) and start your containers:
+   ```sh
+   docker compose down
+   git pull --ff-only
+   docker compose config --images
+   ```
 
-```bash
-git pull
-docker compose up -d
-```
+4. Move the old directory aside. Start only PostgreSQL so the application cannot create tables before the restore. Confirm the server reports 18.x.
 
-_(Wait a few seconds for initialization. Run `docker compose logs postgres` to verify it is healthy)._
+   ```sh
+   mv ./data/postgres ./data/upgrade-v12/postgres
+   mkdir ./data/postgres
+   docker compose up -d --wait postgres
+   docker compose exec -T postgres psql -U cartogram -d cartogram -Atc 'SHOW server_version'
+   ```
 
-5. **Restore Your Data:** Populates your tables, users, and schemas into v18.
-   Feed your saved SQL backup file back into the new container:
+5. Restore into the empty database in [one transaction](https://www.postgresql.org/docs/current/app-pgrestore.html) and compare the map count with step 1.
 
-```bash
-docker exec -i cartogram-docker-postgres-1 psql -U cartogram < postgres12_backup.sql
+   ```sh
+   docker compose exec -T postgres pg_restore -U cartogram -d cartogram --single-transaction < ./data/upgrade-v12/cartogram.dump
+   docker compose exec -T postgres psql -U cartogram -d cartogram -c 'SELECT count(*) FROM cartogram_entry;'
+   ```
 
-```
-
-6. **Clean Up Old Data:** Optional cleanup once verified.
-   Once you confirm your application is running correctly and connecting to the database, you can safely delete the backup data:
-
-```bash
-rm -rf ./data/postgres_old
-rm postgres12_backup.sql
-```
-
-**Note on Authentication:** If your web application throws a `password authentication failed` error after restoring, your old v12 role password may have overwritten the new container's password. You can fix this by logging into the database (`docker exec -it cartogram-docker-postgres-1 psql -U cartogram`) and running:
-
-```sql
-ALTER USER cartogram WITH PASSWORD 'your_password_from_password_txt';
-```
+6. When the counts match, run `docker compose up -d`. For development, restart Flask and Vite as described in [CLI Setup](#cli-setup-without-vs-code). Open a saved map, check its CSV and generate a new map. Retain the original directory and backups until recovery has been verified.
